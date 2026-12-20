@@ -1,12 +1,17 @@
 #!/usr/bin/env bash
 # Zomboid Access for Linux and SteamOS (Steam Deck): installs, updates or removes the mod and the speech bridge.
 # Run it from the unpacked Linux release (the folder holding files/mods/ZomboidAccess and files/ZomboidAccessBridge):
-#   bash install_linux.sh               install or update
-#   bash install_linux.sh --uninstall   remove the bridge and the launch option (the mod and your saves stay)
+#   bash install_linux.sh               install or update (automatic: a systemd user service starts at login,
+#                                        watches for Project Zomboid and runs the bridge; no launch option needed)
+#   bash install_linux.sh --launch-option
+#                                        the old way instead: "<bridge>" %command% in Steam's launch options
+#   bash install_linux.sh --uninstall   remove the bridge, the service and the launch option (mod and saves stay)
 # Everything goes in your home folder, so SteamOS's read-only system is never touched and no password is asked:
 #   the mod                ~/Zomboid/mods/ZomboidAccess   (turned on in ~/Zomboid/mods/default.txt)
 #   the speech bridge      ~/.local/share/ZomboidAccess/ZomboidAccessBridge
-#   the launch option      "<bridge>" %command%  in Project Zomboid's Steam properties (Steam is closed to change it)
+#   the watcher            ~/.local/share/ZomboidAccess/zomboid_access_watcher.py
+#   the user service       ~/.config/systemd/user/zomboid-access.service (enabled for default.target,
+#                          so it also runs in SteamOS Game Mode, where the user manager is up)
 # The bridge speaks through Speech Dispatcher (or Orca when it runs). See the README, "Linux and Steam Deck", for when
 # Speech Dispatcher isn't installed.
 set -euo pipefail
@@ -20,6 +25,10 @@ bridge_dir="$home_dir/ZomboidAccessBridge"
 bridge="$bridge_dir/ZomboidAccessBridge"
 steam_dir="${ZA_STEAM:-$HOME/.local/share/Steam}"
 [ -d "$steam_dir" ] || steam_dir="$HOME/.steam/steam"
+watcher="$home_dir/zomboid_access_watcher.py"
+systemd_dir="${ZA_SYSTEMD_DIR:-${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user}"
+service_name=zomboid-access.service
+service_file="$systemd_dir/$service_name"
 
 say() { printf '%s\n' "$*"; }
 
@@ -177,6 +186,152 @@ enable_mod() {
     say "Turned the mod on (your other mods stay on)."
 }
 
+# Automatic enablement without Steam launch options: a systemd user service, started at login
+# (default.target, which SteamOS reaches in Game Mode too), runs a small watcher. The watcher polls
+# /proc for Project Zomboid the same way the bridge does, and when the game appears it runs the bridge
+# with no arguments: the bridge then speaks while the game runs and closes with it. The bridge's own
+# lock keeps one bridge at a time, so if the player still has the old launch option, that bridge speaks
+# and the watcher stands down until the game closes instead of starting a second one.
+write_watcher() {
+    cat > "$watcher" <<'PY'
+#!/usr/bin/env python3
+# Zomboid Access watcher: run by the zomboid-access systemd user service from login.
+# Waits for Project Zomboid, then runs the speech bridge (no arguments) until the game closes,
+# then waits for the next launch. If another bridge is already speaking (the old Steam launch
+# option), this one stands down for that session: the bridge's lock allows only one at a time.
+import os
+import signal
+import subprocess
+import sys
+import time
+
+BRIDGE = sys.argv[1] if len(sys.argv) > 1 else ""
+GAME_NAMES = ("ProjectZomboid64", "projectzomboid.sh", "ProjectZomboid64.sh")
+GAME_CLASS = b"zombie.gameStates.MainScreenState"
+child = None
+
+
+def proc_args(pid):
+    try:
+        with open("/proc/%s/cmdline" % pid, "rb") as f:
+            return [a for a in f.read().split(b"\0") if a]
+    except OSError:
+        return []
+
+
+def game_running():
+    mine = str(os.getpid())
+    for pid in os.listdir("/proc"):
+        if not pid.isdigit() or pid == mine:
+            continue
+        args = proc_args(pid)
+        if any(GAME_CLASS in a for a in args):
+            return True
+        if args and os.path.basename(args[0].decode("utf-8", "replace")) in GAME_NAMES:
+            return True
+    return False
+
+
+def bridge_running():
+    # A bridge we did not start (e.g. from the Steam launch option) holds the lock and speaks.
+    mine = str(os.getpid())
+    want = os.fsencode(BRIDGE)
+    for pid in os.listdir("/proc"):
+        if not pid.isdigit() or pid == mine:
+            continue
+        if child is not None and int(pid) == child.pid:
+            continue
+        if want in proc_args(pid):
+            return True
+    return False
+
+
+def stop(signum, frame):
+    if child is not None and child.poll() is None:
+        child.terminate()
+    sys.exit(0)
+
+
+def main():
+    global child
+    if not BRIDGE or not os.access(BRIDGE, os.X_OK):
+        print("zomboid-access watcher: bridge not executable: %r" % BRIDGE, flush=True)
+        return 1
+    signal.signal(signal.SIGTERM, stop)
+    signal.signal(signal.SIGINT, stop)
+    while True:
+        while not game_running():
+            time.sleep(1)
+        if bridge_running():
+            # Launch-option mode is speaking for this session; wait for the game to close.
+            while game_running():
+                time.sleep(2)
+            continue
+        child = subprocess.Popen([BRIDGE])
+        child.wait()
+        child = None
+        # The bridge closes with the game. If it stopped early while the game still runs and no
+        # other bridge took over, start it again; if another bridge is speaking, stand down.
+        while game_running() and bridge_running():
+            time.sleep(2)
+        if game_running():
+            time.sleep(2)
+
+
+if __name__ == "__main__":
+    sys.exit(main())
+PY
+    chmod +x "$watcher"
+}
+
+install_service() {
+    if ! command -v python3 >/dev/null 2>&1; then
+        say "python3 isn't here, so the automatic service wasn't installed."
+        return 1
+    fi
+    write_watcher
+    mkdir -p "$systemd_dir/default.target.wants"
+    cat > "$service_file" <<EOF
+[Unit]
+Description=Zomboid Access speech bridge watcher
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/env python3 "$watcher" "$bridge"
+Restart=on-failure
+RestartSec=5
+Environment=PYTHONUNBUFFERED=1
+Environment=DBUS_SESSION_BUS_ADDRESS=unix:path=%t/bus
+
+[Install]
+WantedBy=default.target
+EOF
+    # Enable by hand as well as through systemctl, so it is on at next login even where
+    # systemctl --user cannot reach the user manager right now (e.g. a stand-in home).
+    ln -sf "../$service_name" "$systemd_dir/default.target.wants/$service_name"
+    if command -v systemctl >/dev/null 2>&1; then
+        systemctl --user daemon-reload >/dev/null 2>&1 || true
+        systemctl --user enable "$service_name" >/dev/null 2>&1 || true
+        # Restart so an updated watcher/bridge path takes over; harmless if it wasn't running.
+        systemctl --user restart "$service_name" >/dev/null 2>&1 || \
+            say "The service is installed and enabled; it starts at your next login."
+    else
+        say "systemctl isn't here, so the service file was installed but not started."
+    fi
+    say "Installed the automatic service ($service_name): it starts at login and runs the bridge"
+    say "whenever Project Zomboid starts. No Steam launch option is needed."
+}
+
+remove_service() {
+    if command -v systemctl >/dev/null 2>&1; then
+        systemctl --user disable --now "$service_name" >/dev/null 2>&1 || true
+    fi
+    rm -f "$systemd_dir/default.target.wants/$service_name" "$service_file" "$watcher"
+    if command -v systemctl >/dev/null 2>&1; then
+        systemctl --user daemon-reload >/dev/null 2>&1 || true
+    fi
+}
+
 check_speech() {
     if command -v spd-say >/dev/null 2>&1 || ldconfig -p 2>/dev/null | grep -q 'libspeechd\.so\.2'; then
         return 0
@@ -200,8 +355,13 @@ install() {
     mv "$zomboid/mods/$MOD_ID.new" "$zomboid/mods/$MOD_ID"
     say "Installed the mod in $zomboid/mods/$MOD_ID."
     enable_mod
-    # The bridge: keep the player's voice settings (voices.json) across updates.
-    pkill -x ZomboidAccessBridge >/dev/null 2>&1 || true
+    # The bridge: keep the player's voice settings (voices.json) across updates. Stop the watcher
+    # first so it doesn't restart the bridge halfway through replacing it; install_service starts
+    # it again below (the launch-option path removes the service instead).
+    if command -v systemctl >/dev/null 2>&1; then
+        systemctl --user stop "$service_name" >/dev/null 2>&1 || true
+    fi
+    pkill -f "^$bridge( |$)" >/dev/null 2>&1 || true
     local keep=""
     [ -f "$bridge_dir/voices.json" ] && keep="$(mktemp)" && cp "$bridge_dir/voices.json" "$keep"
     rm -rf "$bridge_dir"
@@ -211,20 +371,38 @@ install() {
     chmod +x "$bridge"
     say "Installed the speech bridge in $bridge_dir."
 
-    steam_was_running=0
-    steam_running && steam_was_running=1
-    if close_steam; then
-        launch_option set || say "In Steam, open Project Zomboid's Properties, and in Launch Options type: \"$bridge\" %command%"
+    if [ "${1:-}" = "--launch-option" ]; then
+        remove_service
+        steam_was_running=0
+        steam_running && steam_was_running=1
+        if close_steam; then
+            launch_option set || say "In Steam, open Project Zomboid's Properties, and in Launch Options type: \"$bridge\" %command%"
+        else
+            say "Steam didn't close, so its launch options weren't changed. In Steam, open Project Zomboid's Properties, and in Launch Options type: \"$bridge\" %command%"
+        fi
+        reopen_steam
+    elif ! install_service; then
+        say "Falling back to the Steam launch option: \"$bridge\" %command%"
+        steam_was_running=0
+        steam_running && steam_was_running=1
+        if close_steam; then
+            launch_option set || true
+        fi
+        reopen_steam
     else
-        say "Steam didn't close, so its launch options weren't changed. In Steam, open Project Zomboid's Properties, and in Launch Options type: \"$bridge\" %command%"
+        # An old launch option, if one is still set, is left alone: that bridge speaks and the
+        # watcher stands down for the session. Removing it is optional and needs Steam closed,
+        # so it is not forced here (Game Mode included).
+        say "If Project Zomboid still has the old bridge launch option, it keeps working and the"
+        say "watcher stands down; you can clear it in Steam's Properties whenever you like."
     fi
-    reopen_steam
     check_speech
     "$bridge" --test >/dev/null 2>&1 || true
     say "Done. You should have just heard: Zomboid Access is speaking through ..."
 }
 
 uninstall() {
+    remove_service
     steam_was_running=0
     steam_running && steam_was_running=1
     if close_steam; then
@@ -233,7 +411,7 @@ uninstall() {
         say "Steam didn't close: remove the bridge from Project Zomboid's launch options yourself."
     fi
     reopen_steam
-    pkill -x ZomboidAccessBridge >/dev/null 2>&1 || true
+    pkill -f "^$bridge( |$)" >/dev/null 2>&1 || true
     rm -rf "$bridge_dir"
     say "Removed the speech bridge. The mod stays in $zomboid/mods/$MOD_ID: turn it off in the game's Mods screen, or delete that folder."
 }
@@ -241,5 +419,6 @@ uninstall() {
 case "${1:-}" in
     --uninstall) uninstall ;;
     ""|--install) install ;;
-    *) say "Usage: bash install_linux.sh [--uninstall]"; exit 2 ;;
+    --launch-option) install --launch-option ;;
+    *) say "Usage: bash install_linux.sh [--uninstall|--launch-option]"; exit 2 ;;
 esac
