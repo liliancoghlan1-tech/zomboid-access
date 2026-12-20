@@ -1,8 +1,10 @@
 # Zomboid Access speech bridge.
 # The Zomboid Access game mod writes one line per thing to say into
-# %USERPROFILE%\Zomboid\Lua\ZomboidAccess_speech.txt. This program watches that file and speaks each new line
-# through Prism (https://github.com/ethindp/prism), which talks to whichever screen reader is running
-# (NVDA, JAWS, ZDSR, ...) or, with none, to the Windows voices (OneCore, SAPI).
+# %USERPROFILE%\Zomboid\Lua\ZomboidAccess_speech.txt (~/Zomboid/Lua on Linux). This program watches that file and
+# speaks each new line through Prism (https://github.com/ethindp/prism), which talks to whichever screen reader is
+# running (NVDA, JAWS, ZDSR, ...) or, with none, to the Windows voices (OneCore, SAPI).
+# On Linux (and so SteamOS on the Steam Deck) Prism speaks through Orca when it runs, or else Speech Dispatcher.
+# If Prism finds neither, the bridge falls back to the spd-say command, and then to espeak-ng / espeak.
 # A line is "S<tab>text" (say now, interrupting), "Q<tab>text" (say after), "P<tab>text" (say now, and don't let
 # the next lines cut it off), "G<tab>text" (the tutorial guide on the radio, see Speaker.say) or "U<tab>text"
 # (urgent: always interrupts). Lines starting with "#" mark a fresh file.
@@ -20,6 +22,7 @@
 #                                        and closes when the game closes. (The installer sets this up.)
 #   ZomboidAccessBridge.exe             waits for the game to start, speaks while it runs, closes with it.
 #   ZomboidAccessBridge.exe --test      says one line through the screen reader and exits.
+# On Linux the program is called ZomboidAccessBridge (no .exe) and is used the same way.
 # Files: it reads the speech file and the game log, writes the voice list for the mod (Zomboid\Lua), and keeps its
 # voice settings (voices.json) and log next to itself. When the game closes it deletes the speech file and the
 # voice list (the mod starts the speech file again each time and keeps it small). No network.
@@ -35,11 +38,17 @@ import threading
 import time
 
 VERSION = "0.9.4"
-ZOMBOID = os.path.join(os.path.expandvars("%USERPROFILE%"), "Zomboid")
+WINDOWS = sys.platform == "win32"
+LINUX = sys.platform.startswith("linux")
+# The game's own folder: %USERPROFILE%\Zomboid on Windows, ~/Zomboid on Linux.
+ZOMBOID = os.path.join(os.path.expandvars("%USERPROFILE%") if WINDOWS else os.path.expanduser("~"), "Zomboid")
 SPEECH_FILE = os.path.join(ZOMBOID, "Lua", "ZomboidAccess_speech.txt")
 STATE_FILE = os.path.join(ZOMBOID, "Lua", "ZomboidAccess_voices.txt")
 CONSOLE_FILE = os.path.join(ZOMBOID, "console.txt")
 GAME_EXE = "ProjectZomboid64.exe"
+# On Linux the game is ProjectZomboid64 (a launcher) or projectzomboid.sh, which run Java with this main class.
+LINUX_GAME_NAMES = ("ProjectZomboid64", "projectzomboid.sh", "ProjectZomboid64.sh")
+LINUX_GAME_CLASS = b"zombie.gameStates.MainScreenState"
 POLL_S = 0.04
 
 # What the game's log says, and what to say then. Every way into a world goes
@@ -144,7 +153,13 @@ class Tail:
 
 
 SCREEN_READER = "screen reader"
-ENGINES = {"SAPI": "SAPI", "OneCore": "ONE_CORE"}  # what players can choose besides the screen reader
+# What players can choose besides the screen reader: a voice of its own, with its own speed and volume.
+if WINDOWS:
+    ENGINES = {"SAPI": "SAPI", "OneCore": "ONE_CORE"}
+elif LINUX:
+    ENGINES = {"Speech Dispatcher": "SPEECH_DISPATCHER"}
+else:
+    ENGINES = {}
 CHANNELS = ("speech", "radio")
 DEFAULT_VOICE = {"engine": SCREEN_READER, "voice": "", "rate": 50, "volume": 100}
 
@@ -165,7 +180,7 @@ class Channel:
 
     def configure(self, ctx, prism):
         self.own = None
-        if self.engine == SCREEN_READER:
+        if self.engine == SCREEN_READER or ctx is None or self.engine not in ENGINES:
             return
         try:
             b = ctx.create(getattr(prism.BackendId, ENGINES[self.engine]))
@@ -184,14 +199,96 @@ class Channel:
                       exc_info=True)
 
 
+class CommandVoice:
+    """Linux fallback when Prism finds no backend (no Orca, and no libspeechd it can load): speak with the spd-say
+    command (Speech Dispatcher), or with espeak-ng / espeak straight. Looks enough like a Prism backend for Speaker.
+    Never waits for the words to be said: the bridge keeps reading the speech file meanwhile."""
+
+    class _Features:
+        supports_output = False
+        supports_is_speaking = True
+
+    features = _Features()
+
+    def __init__(self, name, path):
+        self.name = name
+        self.path = path
+        self.proc = None
+        self.pending = []  # espeak has no queue of its own: lines waiting their turn
+        self.lock = threading.Lock()
+        if name != "spd-say":
+            threading.Thread(target=self._espeakLoop, daemon=True).start()
+
+    @classmethod
+    def find(cls):
+        import shutil
+        for name in ("spd-say", "espeak-ng", "espeak"):
+            path = shutil.which(name)
+            if path:
+                return cls(name, path)
+        return None
+
+    @property
+    def speaking(self):
+        with self.lock:
+            return bool(self.pending) or (self.proc is not None and self.proc.poll() is None)
+
+    def _start(self, args, text):
+        proc = subprocess.Popen(args, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        try:
+            proc.stdin.write(text.encode("utf-8"))
+            proc.stdin.close()
+        except OSError:
+            pass
+        return proc
+
+    def speak(self, text, interrupt):
+        if self.name == "spd-say":
+            # Speech Dispatcher queues lines itself; "-C" stops what is being said. "-e" reads the text from
+            # standard input, so nothing in it can be taken as an option. spd-say only hands the line over and
+            # exits, so waiting for the last one keeps the lines (and a "-C") in order.
+            if self.proc is not None:
+                try:
+                    self.proc.wait(timeout=2)
+                except subprocess.TimeoutExpired:
+                    pass
+            if interrupt:
+                subprocess.run([self.path, "-C"], timeout=5, stdin=subprocess.DEVNULL,
+                               stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            self.proc = self._start([self.path, "-e", "-N", "ZomboidAccess"], text)
+            return
+        with self.lock:
+            if interrupt:
+                self.pending = []
+                if self.proc is not None and self.proc.poll() is None:
+                    self.proc.terminate()
+            self.pending.append(text)
+
+    output = speak
+
+    def _espeakLoop(self):
+        while True:
+            with self.lock:
+                busy = self.proc is not None and self.proc.poll() is None
+                text = self.pending.pop(0) if self.pending and not busy else None
+                if text is not None:
+                    self.proc = self._start([self.path, "--stdin"], text)
+            time.sleep(0.05)
+
+
 class Speaker:
     """Prism, with one voice per channel, and the tutorial guide's protection the NVDA add-on had."""
 
     def __init__(self):
-        import prism  # here, not at the top: if it can't load, the game must still start
-
-        self.prism = prism
-        self.ctx = prism.Context()
+        try:
+            import prism  # here, not at the top: if it can't load, the game must still start
+            self.prism = prism
+            self.ctx = prism.Context()
+        except Exception:
+            if WINDOWS:
+                raise
+            log.error("Prism could not load; using the speech commands instead", exc_info=True)
+            self.prism = self.ctx = None
         self.reader = None
         self.nextCheck = 0.0
         self._pick()
@@ -224,10 +321,17 @@ class Speaker:
 
     def _listVoices(self):
         voices = []
+        if self.ctx is None:
+            return voices
         for engine, bid in ENGINES.items():
             try:
                 b = self.ctx.create(getattr(self.prism.BackendId, bid))
-                voices += [(engine, b.get_voice_name(i)) for i in range(b.voices_count)]
+                names = [b.get_voice_name(i) for i in range(b.voices_count)]
+                if bid == "SPEECH_DISPATCHER":
+                    # eSpeak NG gives every language dozens of variants ("English+Adam"): over 13,000 entries,
+                    # too many for a list read by ear. Keep one voice per language.
+                    names = [n for n in names if "+" not in n]
+                voices += [(engine, n) for n in names]
             except Exception:
                 log.info("no %s voices", engine)
         return voices
@@ -266,9 +370,17 @@ class Speaker:
 
     def _pick(self):
         try:
+            if self.ctx is None:
+                raise RuntimeError("Prism is not loaded")
             best = self.ctx.acquire_best()
         except Exception:
-            log.error("no speech backend", exc_info=True)
+            if self.reader is None and not WINDOWS:
+                self.reader = CommandVoice.find()
+                if self.reader:
+                    log.info("screen reader: none; speaking with %s", self.reader.name)
+                    return
+            if self.reader is None:
+                log.error("no speech backend", exc_info=True)
             return
         if self.reader is None or best.name != self.reader.name:
             self.reader = best
@@ -411,7 +523,30 @@ class Loading:
         }[self.phase])
 
 
+def _linuxGameRunning():
+    # Look through /proc for the game: its launcher by name, or the Java process by its main class.
+    mine = os.getpid()
+    for pid in os.listdir("/proc"):
+        if not pid.isdigit() or int(pid) == mine:
+            continue
+        try:
+            with open("/proc/%s/cmdline" % pid, "rb") as f:
+                args = f.read().split(b"\0")
+        except OSError:
+            continue
+        if any(LINUX_GAME_CLASS in a for a in args):
+            return True
+        if args and args[0] and os.path.basename(args[0].decode("utf-8", "replace")) in LINUX_GAME_NAMES:
+            return True
+    return False
+
+
 def _gameRunning():
+    if not WINDOWS:
+        try:
+            return _linuxGameRunning()
+        except Exception:
+            return True
     try:
         out = subprocess.run(
             ["tasklist", "/FI", "IMAGENAME eq " + GAME_EXE, "/NH"],
@@ -424,6 +559,17 @@ def _gameRunning():
 
 def _alreadyRunning():
     # One bridge at a time, or every line is said twice.
+    if not WINDOWS:
+        import fcntl
+        folder = os.environ.get("XDG_RUNTIME_DIR") or _here()
+        try:
+            _alreadyRunning.lock = open(os.path.join(folder, "ZomboidAccessBridge.lock"), "w")
+            fcntl.flock(_alreadyRunning.lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            return False
+        except BlockingIOError:
+            return True
+        except OSError:
+            return False
     kernel32 = ctypes.windll.kernel32
     _alreadyRunning.mutex = kernel32.CreateMutexW(None, False, "Local\\ZomboidAccessBridge")
     return kernel32.GetLastError() == 183  # ERROR_ALREADY_EXISTS
@@ -459,17 +605,11 @@ def main(argv):
         return 0
 
     # Steam waits on us: start the game first, so a problem with speech never keeps it from starting.
-    # The packaged bridge points Windows' DLL search at its own folder, and a program it starts inherits that: the game
-    # then loaded the bridge's VCRUNTIME140.dll and kept it open. Give the game the normal search.
-    # (Then put ours back: the bridge itself still loads Prism from there.)
-    kernel32, ours = ctypes.windll.kernel32, ctypes.create_unicode_buffer(1024)
-    hadOurs = kernel32.GetDllDirectoryW(1024, ours) > 0
-    kernel32.SetDllDirectoryW(None)
     try:
-        game = subprocess.Popen(argv) if argv else None
-    finally:
-        if hadOurs:
-            kernel32.SetDllDirectoryW(ours.value)
+        game = startGame(argv) if argv else None
+    except OSError:
+        log.error("could not start the game", exc_info=True)
+        return 1
     if game:
         log.info("started the game, pid %d", game.pid)
     try:
@@ -477,6 +617,30 @@ def main(argv):
     except Exception:
         log.error("the bridge stopped", exc_info=True)
         return game.wait() if game else 1
+
+
+def startGame(argv):
+    if not WINDOWS:
+        # The packaged bridge (PyInstaller) points LD_LIBRARY_PATH at its own folder, and a program it starts would
+        # inherit that and could load the bridge's libraries. Give the game what Steam gave us.
+        env = dict(os.environ)
+        if getattr(sys, "frozen", False):
+            if "LD_LIBRARY_PATH_ORIG" in env:
+                env["LD_LIBRARY_PATH"] = env.pop("LD_LIBRARY_PATH_ORIG")
+            else:
+                env.pop("LD_LIBRARY_PATH", None)
+        return subprocess.Popen(argv, env=env)
+    # The packaged bridge points Windows' DLL search at its own folder, and a program it starts inherits that: the game
+    # then loaded the bridge's VCRUNTIME140.dll and kept it open. Give the game the normal search.
+    # (Then put ours back: the bridge itself still loads Prism from there.)
+    kernel32, ours = ctypes.windll.kernel32, ctypes.create_unicode_buffer(1024)
+    hadOurs = kernel32.GetDllDirectoryW(1024, ours) > 0
+    kernel32.SetDllDirectoryW(None)
+    try:
+        return subprocess.Popen(argv)
+    finally:
+        if hadOurs:
+            kernel32.SetDllDirectoryW(ours.value)
 
 
 def speak(game):

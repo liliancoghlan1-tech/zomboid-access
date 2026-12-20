@@ -1,6 +1,7 @@
 __pycache__/
 *.pyc
 bridge/.venv/
+bridge/.venv-linux/
 bridge/build/
 bridge/bridge.log
 installer/files/
