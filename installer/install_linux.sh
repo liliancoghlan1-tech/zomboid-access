@@ -194,32 +194,55 @@ enable_mod() {
 # started it runs the bridge with --game-starting: the bridge says "Starting Project Zomboid", speaks
 # while the game runs and closes with it. The bridge's own lock keeps one bridge at a time, so if the
 # player still has the old launch option, that bridge speaks and the watcher's bridge stands down.
+# When Project Zomboid is uninstalled in Steam (Manage, Uninstall), the watcher notices through the
+# same inotify and removes Zomboid Access too (mod, bridge, watcher, service); saves stay.
 write_watcher() {
     cat > "$watcher" <<'PY'
 #!/usr/bin/env python3
 # Zomboid Access watcher: run by the zomboid-access systemd user service from login.
-# Sleeps until something is written in the game's folder (~/Zomboid: the game writes its log there as
-# soon as it starts), then checks once whether Project Zomboid is running, and if it has just started,
-# runs the speech bridge until the game closes. No timer: while nothing happens it uses no CPU.
-# If another bridge is already speaking (the old Steam launch option), the bridge's lock makes the one
-# started here stand down at once.
+# Usage: zomboid_access_watcher.py <bridge> <Zomboid folder> <Steam folder> <service file>
+# - Sleeps until something is written in the game's folder (~/Zomboid: the game writes its log there as
+#   soon as it starts), then checks once whether Project Zomboid is running, and if it has just started,
+#   runs the speech bridge until the game closes. No timer: while nothing happens it uses no CPU.
+#   If another bridge is already speaking (the old Steam launch option), the bridge's lock makes the one
+#   started here stand down at once.
+# - Also sleeps on the Steam libraries' steamapps folders: when Project Zomboid is uninstalled in Steam
+#   (its appmanifest_108600.acf and its steamapps/common/ProjectZomboid folder both gone from every
+#   library, checked again a minute later), Zomboid Access removes itself: the mod, the bridge, this
+#   watcher and its service. Saves and the rest of ~/Zomboid stay. A library that isn't there (an SD card
+#   taken out) never counts as "uninstalled".
 import ctypes
 import ctypes.util
 import os
+import re
 import select
+import shutil
 import signal
+import struct
 import subprocess
 import sys
 import time
 
 BRIDGE = sys.argv[1] if len(sys.argv) > 1 else ""
 ZOMBOID = sys.argv[2] if len(sys.argv) > 2 else os.path.join(os.path.expanduser("~"), "Zomboid")
+STEAM = sys.argv[3] if len(sys.argv) > 3 else os.path.join(os.path.expanduser("~"), ".local", "share", "Steam")
+SERVICE_FILE = sys.argv[4] if len(sys.argv) > 4 else ""
+APPID = "108600"
+MANIFEST = "appmanifest_%s.acf" % APPID
+GAME_DIR = "ProjectZomboid"
+MOD_ID = "ZomboidAccess"
 GAME_NAMES = ("ProjectZomboid64", "projectzomboid.sh", "ProjectZomboid64.sh")
 GAME_CLASS = b"zombie.gameStates.MainScreenState"
-# IN_MODIFY | IN_CLOSE_WRITE | IN_MOVED_TO | IN_CREATE: writes only, so reading the folder wakes nothing.
-MASK = 0x002 | 0x008 | 0x080 | 0x100
-FALLBACK_S = 30  # only if inotify can't be used: look this often
+IN_MODIFY, IN_CLOSE_WRITE, IN_MOVED_FROM, IN_MOVED_TO, IN_CREATE, IN_DELETE = 0x2, 0x8, 0x40, 0x80, 0x100, 0x200
+WRITES = IN_MODIFY | IN_CLOSE_WRITE | IN_MOVED_TO | IN_CREATE  # writes only: reading the folder wakes nothing
+GONE = IN_DELETE | IN_MOVED_FROM
+CONFIRM_S = 60  # an uninstall is checked again after this long before anything is removed
+FALLBACK_S = 30  # only if inotify can't be used: look this often for the game (uninstalls aren't noticed then)
 child = None
+
+
+def say(text):
+    print("zomboid-access watcher: " + text, flush=True)
 
 
 def proc_args(pid):
@@ -243,41 +266,112 @@ def game_running():
     return False
 
 
-class Folder:
-    """Waits for a write in the game's folder, through inotify."""
+def libraries():
+    """Every Steam library's steamapps folder that Steam lists, mounted or not."""
+    main = os.path.join(STEAM, "steamapps")
+    found = [main]
+    try:
+        with open(os.path.join(main, "libraryfolders.vdf"), encoding="utf-8", errors="replace") as f:
+            for m in re.finditer(r'"path"\s*"((?:[^"\\]|\\.)*)"', f.read()):
+                p = os.path.join(m.group(1).replace("\\\\", "\\"), "steamapps")
+                if os.path.realpath(p) not in [os.path.realpath(x) for x in found]:
+                    found.append(p)
+    except OSError:
+        pass
+    return found
 
-    def __init__(self, path):
+
+def game_installed():
+    """True if any library has the game, False if every library that holds it is there and it is gone,
+    None if a library is missing (an SD card out) and so nothing can be said."""
+    missing_library = False
+    for lib in libraries():
+        if not os.path.isdir(lib):
+            missing_library = True
+            continue
+        if os.path.exists(os.path.join(lib, MANIFEST)) or os.path.isdir(os.path.join(lib, "common", GAME_DIR)):
+            return True
+    return None if missing_library else False
+
+
+class Inotify:
+    """Waits for changes in a few folders, through inotify."""
+
+    def __init__(self):
         self.fd = None
+        self.libc = None
         try:
-            libc = ctypes.CDLL(ctypes.util.find_library("c") or "libc.so.6", use_errno=True)
-            fd = libc.inotify_init1(os.O_NONBLOCK | os.O_CLOEXEC)
+            self.libc = ctypes.CDLL(ctypes.util.find_library("c") or "libc.so.6", use_errno=True)
+            fd = self.libc.inotify_init1(os.O_NONBLOCK | os.O_CLOEXEC)
             if fd < 0:
                 raise OSError(ctypes.get_errno(), "inotify_init1")
-            os.makedirs(path, exist_ok=True)
-            if libc.inotify_add_watch(fd, os.fsencode(path), MASK) < 0:
-                os.close(fd)
-                raise OSError(ctypes.get_errno(), "inotify_add_watch")
             self.fd = fd
         except (OSError, AttributeError) as e:
-            print("zomboid-access watcher: inotify unavailable (%s); checking every %d s" % (e, FALLBACK_S),
-                  flush=True)
+            say("inotify unavailable (%s); checking for the game every %d s" % (e, FALLBACK_S))
 
-    def drain(self):
-        if self.fd is None:
-            return
+    def add(self, path, mask):
+        if self.fd is None or not os.path.isdir(path):
+            return None
+        wd = self.libc.inotify_add_watch(self.fd, os.fsencode(path), mask)
+        return wd if wd >= 0 else None
+
+    def _read(self):
+        events = []
         try:
-            while os.read(self.fd, 65536):
-                pass
+            while True:
+                data = os.read(self.fd, 65536)
+                if not data:
+                    break
+                i = 0
+                while i + 16 <= len(data):
+                    wd, mask, _cookie, size = struct.unpack_from("iIII", data, i)
+                    name = data[i + 16:i + 16 + size].rstrip(b"\0").decode("utf-8", "replace")
+                    events.append((wd, mask, name))
+                    i += 16 + size
         except BlockingIOError:
             pass
+        return events
+
+    def drain(self):
+        if self.fd is not None:
+            self._read()
 
     def wait(self):
         if self.fd is None:
             time.sleep(FALLBACK_S)
-            return
+            return None
         select.select([self.fd], [], [])
         time.sleep(0.5)  # let a burst of writes settle, then look once
-        self.drain()
+        return self._read()
+
+
+def remove_self():
+    """Project Zomboid is gone: remove the mod, the bridge, this watcher and its service."""
+    say("Project Zomboid was uninstalled; removing Zomboid Access")
+    spd = shutil.which("spd-say")
+    if spd:
+        subprocess.run([spd, "-w", "Project Zomboid was uninstalled, so Zomboid Access removed itself too."],
+                       stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=30)
+    shutil.rmtree(os.path.join(ZOMBOID, "mods", MOD_ID), ignore_errors=True)
+    bridge_dir = os.path.dirname(BRIDGE)
+    if os.path.basename(bridge_dir) == "ZomboidAccessBridge":
+        shutil.rmtree(bridge_dir, ignore_errors=True)
+    if SERVICE_FILE:
+        name = os.path.basename(SERVICE_FILE)
+        for path in (os.path.join(os.path.dirname(SERVICE_FILE), "default.target.wants", name), SERVICE_FILE):
+            try:
+                os.remove(path)
+            except OSError:
+                pass
+        if shutil.which("systemctl"):
+            subprocess.run(["systemctl", "--user", "daemon-reload"], timeout=30,
+                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    try:
+        os.remove(os.path.abspath(__file__))
+    except OSError:
+        pass
+    # Steam's launch option, if the old way was ever used, points at the removed bridge; Steam can't be
+    # changed while it runs, and a missing program there only means the option is left over.
 
 
 def stop(signum, frame):
@@ -289,11 +383,22 @@ def stop(signum, frame):
 def main():
     global child
     if not BRIDGE or not os.access(BRIDGE, os.X_OK):
-        print("zomboid-access watcher: bridge not executable: %r" % BRIDGE, flush=True)
+        say("bridge not executable: %r" % BRIDGE)
         return 1
     signal.signal(signal.SIGTERM, stop)
     signal.signal(signal.SIGINT, stop)
-    folder = Folder(ZOMBOID)
+    os.makedirs(ZOMBOID, exist_ok=True)
+    ino = Inotify()
+    zomboid_wd = ino.add(ZOMBOID, WRITES)
+    # Only watch for an uninstall if the game is installed now, in a library that is there.
+    library_wds = set()
+    if game_installed():
+        for lib in libraries():
+            # the manifest goes from steamapps, the game's folder from steamapps/common
+            for folder in (lib, os.path.join(lib, "common")):
+                wd = ino.add(folder, GONE)
+                if wd is not None:
+                    library_wds.add(wd)
     # Logged in with the game already running (or the watcher restarted mid-game): speak, but don't say
     # it is starting.
     running = game_running()
@@ -303,13 +408,21 @@ def main():
         if child is not None:
             child.wait()
             child = None
-            folder.drain()  # what the game wrote while it ran, and while it closed
+            ino.drain()  # what the game wrote while it ran, and while it closed
             running = game_running()
-        folder.wait()
-        now = game_running()
-        if now and not running:
-            child = subprocess.Popen([BRIDGE, "--game-starting"])
-        running = now
+        events = ino.wait()
+        if events is not None and library_wds and any(
+                wd in library_wds and name in (MANIFEST, GAME_DIR, "common") for wd, _m, name in events):
+            if game_installed() is False:
+                time.sleep(CONFIRM_S)
+                if game_installed() is False and not game_running():
+                    remove_self()
+                    return 0
+        if events is None or any(wd == zomboid_wd for wd, _m, _n in events):
+            now = game_running()
+            if now and not running:
+                child = subprocess.Popen([BRIDGE, "--game-starting"])
+            running = now
 
 
 if __name__ == "__main__":
@@ -331,7 +444,7 @@ Description=Zomboid Access speech bridge watcher
 
 [Service]
 Type=simple
-ExecStart=/usr/bin/env python3 "$watcher" "$bridge" "$zomboid"
+ExecStart=/usr/bin/env python3 "$watcher" "$bridge" "$zomboid" "$steam_dir" "$service_file"
 Restart=on-failure
 RestartSec=5
 Environment=PYTHONUNBUFFERED=1
