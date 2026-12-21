@@ -2,7 +2,8 @@
 # Zomboid Access for Linux and SteamOS (Steam Deck): installs, updates or removes the mod and the speech bridge.
 # Run it from the unpacked Linux release (the folder holding files/mods/ZomboidAccess and files/ZomboidAccessBridge):
 #   bash install_linux.sh               install or update (automatic: a systemd user service starts at login,
-#                                        watches for Project Zomboid and runs the bridge; no launch option needed)
+#                                        waits for Project Zomboid to start and runs the bridge; no launch
+#                                        option needed, and no checking on a timer)
 #   bash install_linux.sh --launch-option
 #                                        the old way instead: "<bridge>" %command% in Steam's launch options
 #   bash install_linux.sh --uninstall   remove the bridge, the service and the launch option (mod and saves stay)
@@ -187,27 +188,37 @@ enable_mod() {
 }
 
 # Automatic enablement without Steam launch options: a systemd user service, started at login
-# (default.target, which SteamOS reaches in Game Mode too), runs a small watcher. The watcher polls
-# /proc for Project Zomboid the same way the bridge does, and when the game appears it runs the bridge
-# with no arguments: the bridge then speaks while the game runs and closes with it. The bridge's own
-# lock keeps one bridge at a time, so if the player still has the old launch option, that bridge speaks
-# and the watcher stands down until the game closes instead of starting a second one.
+# (default.target, which SteamOS reaches in Game Mode too), runs a small watcher. The watcher doesn't
+# check on a timer: it sleeps until the kernel (inotify) reports a write in ~/Zomboid, which the game
+# does as soon as it starts (its log, console.txt). Then it checks /proc once, and if the game has just
+# started it runs the bridge with --game-starting: the bridge says "Starting Project Zomboid", speaks
+# while the game runs and closes with it. The bridge's own lock keeps one bridge at a time, so if the
+# player still has the old launch option, that bridge speaks and the watcher's bridge stands down.
 write_watcher() {
     cat > "$watcher" <<'PY'
 #!/usr/bin/env python3
 # Zomboid Access watcher: run by the zomboid-access systemd user service from login.
-# Waits for Project Zomboid, then runs the speech bridge (no arguments) until the game closes,
-# then waits for the next launch. If another bridge is already speaking (the old Steam launch
-# option), this one stands down for that session: the bridge's lock allows only one at a time.
+# Sleeps until something is written in the game's folder (~/Zomboid: the game writes its log there as
+# soon as it starts), then checks once whether Project Zomboid is running, and if it has just started,
+# runs the speech bridge until the game closes. No timer: while nothing happens it uses no CPU.
+# If another bridge is already speaking (the old Steam launch option), the bridge's lock makes the one
+# started here stand down at once.
+import ctypes
+import ctypes.util
 import os
+import select
 import signal
 import subprocess
 import sys
 import time
 
 BRIDGE = sys.argv[1] if len(sys.argv) > 1 else ""
+ZOMBOID = sys.argv[2] if len(sys.argv) > 2 else os.path.join(os.path.expanduser("~"), "Zomboid")
 GAME_NAMES = ("ProjectZomboid64", "projectzomboid.sh", "ProjectZomboid64.sh")
 GAME_CLASS = b"zombie.gameStates.MainScreenState"
+# IN_MODIFY | IN_CLOSE_WRITE | IN_MOVED_TO | IN_CREATE: writes only, so reading the folder wakes nothing.
+MASK = 0x002 | 0x008 | 0x080 | 0x100
+FALLBACK_S = 30  # only if inotify can't be used: look this often
 child = None
 
 
@@ -232,18 +243,41 @@ def game_running():
     return False
 
 
-def bridge_running():
-    # A bridge we did not start (e.g. from the Steam launch option) holds the lock and speaks.
-    mine = str(os.getpid())
-    want = os.fsencode(BRIDGE)
-    for pid in os.listdir("/proc"):
-        if not pid.isdigit() or pid == mine:
-            continue
-        if child is not None and int(pid) == child.pid:
-            continue
-        if want in proc_args(pid):
-            return True
-    return False
+class Folder:
+    """Waits for a write in the game's folder, through inotify."""
+
+    def __init__(self, path):
+        self.fd = None
+        try:
+            libc = ctypes.CDLL(ctypes.util.find_library("c") or "libc.so.6", use_errno=True)
+            fd = libc.inotify_init1(os.O_NONBLOCK | os.O_CLOEXEC)
+            if fd < 0:
+                raise OSError(ctypes.get_errno(), "inotify_init1")
+            os.makedirs(path, exist_ok=True)
+            if libc.inotify_add_watch(fd, os.fsencode(path), MASK) < 0:
+                os.close(fd)
+                raise OSError(ctypes.get_errno(), "inotify_add_watch")
+            self.fd = fd
+        except (OSError, AttributeError) as e:
+            print("zomboid-access watcher: inotify unavailable (%s); checking every %d s" % (e, FALLBACK_S),
+                  flush=True)
+
+    def drain(self):
+        if self.fd is None:
+            return
+        try:
+            while os.read(self.fd, 65536):
+                pass
+        except BlockingIOError:
+            pass
+
+    def wait(self):
+        if self.fd is None:
+            time.sleep(FALLBACK_S)
+            return
+        select.select([self.fd], [], [])
+        time.sleep(0.5)  # let a burst of writes settle, then look once
+        self.drain()
 
 
 def stop(signum, frame):
@@ -259,23 +293,23 @@ def main():
         return 1
     signal.signal(signal.SIGTERM, stop)
     signal.signal(signal.SIGINT, stop)
-    while True:
-        while not game_running():
-            time.sleep(1)
-        if bridge_running():
-            # Launch-option mode is speaking for this session; wait for the game to close.
-            while game_running():
-                time.sleep(2)
-            continue
+    folder = Folder(ZOMBOID)
+    # Logged in with the game already running (or the watcher restarted mid-game): speak, but don't say
+    # it is starting.
+    running = game_running()
+    if running:
         child = subprocess.Popen([BRIDGE])
-        child.wait()
-        child = None
-        # The bridge closes with the game. If it stopped early while the game still runs and no
-        # other bridge took over, start it again; if another bridge is speaking, stand down.
-        while game_running() and bridge_running():
-            time.sleep(2)
-        if game_running():
-            time.sleep(2)
+    while True:
+        if child is not None:
+            child.wait()
+            child = None
+            folder.drain()  # what the game wrote while it ran, and while it closed
+            running = game_running()
+        folder.wait()
+        now = game_running()
+        if now and not running:
+            child = subprocess.Popen([BRIDGE, "--game-starting"])
+        running = now
 
 
 if __name__ == "__main__":
@@ -297,7 +331,7 @@ Description=Zomboid Access speech bridge watcher
 
 [Service]
 Type=simple
-ExecStart=/usr/bin/env python3 "$watcher" "$bridge"
+ExecStart=/usr/bin/env python3 "$watcher" "$bridge" "$zomboid"
 Restart=on-failure
 RestartSec=5
 Environment=PYTHONUNBUFFERED=1

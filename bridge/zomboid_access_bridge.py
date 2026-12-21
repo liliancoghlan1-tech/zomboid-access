@@ -22,6 +22,9 @@
 #                                        and closes when the game closes. (The installer sets this up.)
 #   ZomboidAccessBridge.exe             waits for the game to start, speaks while it runs, closes with it.
 #   ZomboidAccessBridge.exe --test      says one line through the screen reader and exits.
+#   ZomboidAccessBridge --game-starting  (Linux: what the installer's watcher runs when it sees the game start)
+#                                        like no arguments, but says "Starting Project Zomboid" as the launch
+#                                        option does, and gives up if no game shows up within a few seconds.
 # On Linux the program is called ZomboidAccessBridge (no .exe) and is used the same way.
 # Files: it reads the speech file and the game log, writes the voice list for the mod (Zomboid\Lua), and keeps its
 # voice settings (voices.json) and log next to itself. When the game closes it deletes the speech file and the
@@ -604,6 +607,9 @@ def main(argv):
         time.sleep(3)
         return 0
 
+    starting = argv[:1] == ["--game-starting"]
+    if starting:
+        argv = argv[1:]
     # Steam waits on us: start the game first, so a problem with speech never keeps it from starting.
     try:
         game = startGame(argv) if argv else None
@@ -613,7 +619,7 @@ def main(argv):
     if game:
         log.info("started the game, pid %d", game.pid)
     try:
-        return speak(game)
+        return speak(game, starting)
     except Exception:
         log.error("the bridge stopped", exc_info=True)
         return game.wait() if game else 1
@@ -643,7 +649,7 @@ def startGame(argv):
             kernel32.SetDllDirectoryW(ours.value)
 
 
-def speak(game):
+def speak(game, starting=False):
     if _alreadyRunning():
         log.info("another bridge is already speaking")
         return game.wait() if game else 0
@@ -652,8 +658,8 @@ def speak(game):
     sp.writeState()
     speech = Tail(SPEECH_FILE)
     console = Tail(CONSOLE_FILE)
-    loading = Loading(sp, launching=game is not None)
-    if game:
+    loading = Loading(sp, launching=game is not None or starting)
+    if game or starting:
         sp.say("S\t" + STARTING_TEXT)
 
     gameGone = threading.Event()
@@ -662,8 +668,15 @@ def speak(game):
         if game:
             game.wait()
         else:
-            # Started on its own: wait for the game to start, then for it to close.
+            # Started on its own: wait for the game to start, then for it to close. Told the game is starting
+            # (the watcher saw it), don't wait long: if it isn't there after all, there is nothing to say.
+            tries = 0
             while not _gameRunning():
+                tries += 1
+                if starting and tries > 5:
+                    log.info("told the game was starting, but it isn't running")
+                    gameGone.set()
+                    return
                 time.sleep(2)
         # The process Steam started may hand over to another one: wait until no game is left.
         while _gameRunning():
