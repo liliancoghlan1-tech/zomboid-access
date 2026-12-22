@@ -494,6 +494,14 @@ install() {
         say "Run this from the unpacked Zomboid Access Linux release (it needs files/mods/$MOD_ID and files/ZomboidAccessBridge)."
         exit 1
     fi
+    # The game clears its mod list the first time it starts, so turning the mod on before that is undone (as the
+    # Windows setup says too). It leaves reset-mods-42_00.txt behind once it has done that.
+    if [ ! -f "$zomboid/mods/reset-mods-42_00.txt" ]; then
+        say "Start Project Zomboid once, wait about a minute, close it, then run this again."
+        say "(The game clears its mod list the first time it starts, so installing before that would be undone."
+        say "The very first time it stops on a Terms of Service screen; closing it there is fine.)"
+        exit 1
+    fi
     mkdir -p "$zomboid/mods" "$home_dir"
     # The mod: replace it whole, so files a newer version dropped don't linger.
     rm -rf "$zomboid/mods/$MOD_ID.new"

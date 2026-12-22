@@ -1,6 +1,7 @@
 # Zomboid Access speech bridge.
 # The Zomboid Access game mod writes one line per thing to say into
-# %USERPROFILE%\Zomboid\Lua\ZomboidAccess_speech.txt (~/Zomboid/Lua on Linux). This program watches that file and
+# %USERPROFILE%\Zomboid\Lua\ZomboidAccess_speech.txt (~/Zomboid/Lua on Linux), or from Build 42.23 on into
+# Zomboid\mod_storage\zomboidaccess\ZomboidAccess_speech.txt; the bridge reads both. This program watches that file and
 # speaks each new line through Prism (https://github.com/ethindp/prism), which talks to whichever screen reader is
 # running (NVDA, JAWS, ZDSR, ...) or, with none, to the Windows voices (OneCore, SAPI).
 # On Linux (and so SteamOS on the Steam Deck) Prism speaks through Orca when it runs, or else Speech Dispatcher.
@@ -47,6 +48,12 @@ LINUX = sys.platform.startswith("linux")
 ZOMBOID = os.path.join(os.path.expandvars("%USERPROFILE%") if WINDOWS else os.path.expanduser("~"), "Zomboid")
 SPEECH_FILE = os.path.join(ZOMBOID, "Lua", "ZomboidAccess_speech.txt")
 STATE_FILE = os.path.join(ZOMBOID, "Lua", "ZomboidAccess_voices.txt")
+# From Build 42.23 the game puts what a mod writes with getFileWriter (and reads with getFileReader) in
+# Zomboid/mod_storage/<mod id, lower case>/ instead of Zomboid/Lua/, and says so in console.txt. The bridge reads
+# the speech file from both places and writes the voice list to both, so it works with either kind of build.
+MOD_STORAGE = os.path.join(ZOMBOID, "mod_storage", "zomboidaccess")
+SPEECH_FILES = [SPEECH_FILE, os.path.join(MOD_STORAGE, "ZomboidAccess_speech.txt")]
+STATE_FILES = [STATE_FILE, os.path.join(MOD_STORAGE, "ZomboidAccess_voices.txt")]
 CONSOLE_FILE = os.path.join(ZOMBOID, "console.txt")
 GAME_EXE = "ProjectZomboid64.exe"
 # On Linux the game is ProjectZomboid64 (a launcher) or projectzomboid.sh, which run Java with this main class.
@@ -346,11 +353,15 @@ class Speaker:
         for c, ch in self.channels.items():
             st = ch.settings
             lines.append("set\t%s\t%s\t%s\t%d\t%d" % (c, st["engine"], st["voice"], st["rate"], st["volume"]))
-        try:
-            with open(STATE_FILE, "w", encoding="utf-8", newline="\n") as f:
-                f.write("\n".join(lines) + "\n")
-        except OSError:
-            log.error("could not write the voice list", exc_info=True)
+        for path in STATE_FILES:
+            try:
+                # The game makes these folders only once something writes there: on a fresh install, neither
+                # Zomboid/Lua nor the mod's mod_storage folder may exist yet.
+                os.makedirs(os.path.dirname(path), exist_ok=True)
+                with open(path, "w", encoding="utf-8", newline="\n") as f:
+                    f.write("\n".join(lines) + "\n")
+            except OSError:
+                log.error("could not write the voice list to %s", path, exc_info=True)
 
     def setVoice(self, fields):
         # "V<tab>channel<tab>engine<tab>voice<tab>speed<tab>volume", from Options, Accessibility.
@@ -580,12 +591,15 @@ def _alreadyRunning():
 
 def useZomboidFolder(argv):
     # The game keeps its folder in %USERPROFILE%\Zomboid unless it was started with -cachedir=<folder>.
-    global ZOMBOID, SPEECH_FILE, STATE_FILE, CONSOLE_FILE, OPTIONS_FILE
+    global ZOMBOID, SPEECH_FILE, STATE_FILE, CONSOLE_FILE, OPTIONS_FILE, MOD_STORAGE, SPEECH_FILES, STATE_FILES
     for a in argv:
         if a.lower().startswith("-cachedir="):
             ZOMBOID = os.path.join(a.split("=", 1)[1].strip('"'), "Zomboid")
     SPEECH_FILE = os.path.join(ZOMBOID, "Lua", "ZomboidAccess_speech.txt")
     STATE_FILE = os.path.join(ZOMBOID, "Lua", "ZomboidAccess_voices.txt")
+    MOD_STORAGE = os.path.join(ZOMBOID, "mod_storage", "zomboidaccess")
+    SPEECH_FILES = [SPEECH_FILE, os.path.join(MOD_STORAGE, "ZomboidAccess_speech.txt")]
+    STATE_FILES = [STATE_FILE, os.path.join(MOD_STORAGE, "ZomboidAccess_voices.txt")]
     CONSOLE_FILE = os.path.join(ZOMBOID, "console.txt")
     OPTIONS_FILE = os.path.join(ZOMBOID, "options.ini")
 
@@ -656,7 +670,7 @@ def speak(game, starting=False):
 
     sp = Speaker()
     sp.writeState()
-    speech = Tail(SPEECH_FILE)
+    speeches = [Tail(path) for path in SPEECH_FILES]  # only one of them is written, depending on the build
     console = Tail(CONSOLE_FILE)
     loading = Loading(sp, launching=game is not None or starting)
     if game or starting:
@@ -689,18 +703,23 @@ def speak(game, starting=False):
             sp.refresh()
             for raw in console.read():
                 loading.line(raw)
-            for raw in speech.read():
-                loading.heard()
-                sp.say(raw.decode("utf-8", "replace").rstrip("\r"))
+            for speech in speeches:
+                if os.path.islink(speech.path):
+                    continue  # a link someone made to the other file, which is read anyway: don't say it twice
+                for raw in speech.read():
+                    loading.heard()
+                    sp.say(raw.decode("utf-8", "replace").rstrip("\r"))
             loading.tick()
         except Exception:
             log.error("poll failed", exc_info=True)
         time.sleep(POLL_S)
     log.info("the game has closed")
     # Nothing in these files is needed once the game is gone.
-    for path in (SPEECH_FILE, STATE_FILE):
+    # A link someone put there by hand is left alone, so nothing is ever removed through it.
+    for path in SPEECH_FILES + STATE_FILES:
         try:
-            os.remove(path)
+            if not os.path.islink(path):
+                os.remove(path)
         except OSError:
             pass
     return 0
