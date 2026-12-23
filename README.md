@@ -12,8 +12,8 @@ Made by Lilian Coghlan. MIT licence. Street names and lines come from the game's
 
 What you need
 -------------
-- Project Zomboid, Build 42 (made and tested on 42.21), on Windows.
-- A screen reader: NVDA, JAWS, ZDSR and others work. With none running, it speaks with the Windows voices.
+- Project Zomboid, Build 42 (made and tested on 42.21), on Windows, or on Linux and SteamOS (Steam Deck) with the game's own Linux version (see Linux and Steam Deck).
+- A screen reader: NVDA, JAWS, ZDSR and others work. With none running, it speaks with the Windows voices. On Linux it speaks through Orca when it runs, or else Speech Dispatcher.
 - Steam (the installer sets the game's Steam launch option; see Installing).
 - The game set to English (the mod's own words are English; the game's words follow the game's language).
 - A controller (tested with a PlayStation 5 controller; any controller works, see Controller). The menus and character creation are read only through a controller. In the world, the keyboard keys below work too.
@@ -40,6 +40,28 @@ Reinstall copies every file again, if something seems broken. Uninstall removes 
 
 The game mod writes what to say into a file (Zomboid\Lua\ZomboidAccess_speech.txt), and the speech bridge reads it out through your screen reader, using Prism (https://github.com/ethindp/prism). Both are needed. The file stays small (it starts again past 256 KB) and the bridge deletes it when the game closes. The bridge reads only that file and the game's log; it doesn't use the network. While the game starts, while a world loads, and on the "press to start" screen, the game runs no mod code at all, so the bridge watches the game's log and says what's happening itself.
 Not using Steam? Run the bridge with the game after it, for example: "%LOCALAPPDATA%\ZomboidAccess\ZomboidAccessBridge.exe" "C:\Games\ProjectZomboid\ProjectZomboid64.exe". It starts the game and closes with it.
+
+
+Linux and Steam Deck
+--------------------
+The mod itself is the same on every system; only the speech bridge and the installer differ. Use the game's own Linux version (on the Steam Deck that is what Steam installs; don't force Proton).
+1. Start Project Zomboid once and close it, as in step 1 above.
+2. Download Zomboid-Access-<version>-linux.tar.gz from the newest release, unpack it, and in a terminal (on the Steam Deck: Desktop Mode, Konsole) run:
+   bash Zomboid-Access/install_linux.sh
+   It copies the mod into ~/Zomboid/mods and turns it on, copies the speech bridge to ~/.local/share/ZomboidAccess, and installs a systemd user service (zomboid-access.service in ~/.config/systemd/user) that starts at login — including SteamOS Game Mode — watches for Project Zomboid, and runs the bridge whenever the game starts, closing it when the game closes. It doesn't check on a timer: it sleeps until the game writes its log in ~/Zomboid, so it uses no CPU while you aren't playing. No Steam launch option is needed, and Steam is not closed or changed. Everything stays in your home folder: nothing on SteamOS's read-only system is changed and no password is asked. It ends with a spoken test.
+   If Project Zomboid still has the old bridge launch option ("<bridge>" %command%) from an earlier install, it is left alone: that bridge speaks and the watcher stands down for the session, so nothing is said twice. Clearing it in Steam's Properties is optional. To use the old launch-option way instead of the service: bash install_linux.sh --launch-option (Steam has to be closed to change it: the script closes it and opens it again, but not in Game Mode).
+   Updating: run the newer release's install_linux.sh. Your voice settings are kept. Removing: uninstall Project Zomboid in Steam (Manage, Uninstall, which works in Game Mode) and Zomboid Access removes itself too: the mod, the bridge and the service, with a spoken line when it's done; your saves stay. It waits until both the game's folder and its Steam manifest are gone from every Steam library and checks again a minute later, so an update, a verify, moving the game to another library or taking out an SD card doesn't count. To remove only Zomboid Access and keep the game: bash install_linux.sh --uninstall (removes the bridge, the service and the launch option; the mod and your saves stay).
+3. Start the game from Steam as usual. The bridge starts by itself.
+
+Speech on Linux: the bridge uses Prism too, which speaks through Orca if it is running, or else Speech Dispatcher (the libspeechd library and the speech-dispatcher service, usually with eSpeak NG). If Prism finds neither, the bridge falls back to the spd-say command, then to espeak-ng. In Options, Accessibility, either voice can also be a Speech Dispatcher voice of its own, with its own speed and volume (one voice per language is listed).
+Most desktop Linux systems with a screen reader already have Speech Dispatcher (on Fedora: sudo dnf install speech-dispatcher espeak-ng; on Debian and Ubuntu: sudo apt install speech-dispatcher). If the installer says Speech Dispatcher isn't there on SteamOS, it has to be added to the system, which SteamOS keeps read-only, and a SteamOS update can remove it again:
+   sudo steamos-readonly disable
+   sudo pacman-key --init && sudo pacman-key --populate archlinux holo
+   sudo pacman -S speech-dispatcher espeak-ng
+   sudo steamos-readonly enable
+(This needs a password set for the deck user with passwd.)
+To check speech by itself: ~/.local/share/ZomboidAccess/ZomboidAccessBridge/ZomboidAccessBridge --test
+Building the Linux bridge and release yourself: bash installer/build_release_linux.sh (needs Python 3.10 or later; builds dist/Zomboid-Access-<version>-linux.tar.gz).
 
 
 Tutorial

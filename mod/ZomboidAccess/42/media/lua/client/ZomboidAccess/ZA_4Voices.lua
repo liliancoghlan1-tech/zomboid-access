@@ -1,7 +1,8 @@
 -- Zomboid Access: the mod's settings at the end of the game's Options, Accessibility tab: positions in lists on or
 -- off, and the voices.
--- Two voices: everything the mod says, and the radio (the tutorial guide). Each is the screen reader, or a SAPI or
--- OneCore voice with its own speed and volume, so the radio can talk alongside the screen reader.
+-- Two voices: everything the mod says, and the radio (the tutorial guide). Each is the screen reader, or a voice of
+-- its own (SAPI or OneCore on Windows, Speech Dispatcher on Linux) with its own speed and volume, so the radio can
+-- talk alongside the screen reader.
 -- The speech bridge lists the voices and the current settings in Zomboid/Lua/ZomboidAccess_voices.txt, and keeps
 -- the settings itself; a change here goes to it at once ("V" line), with a sample for the radio ("T" line).
 
@@ -114,9 +115,9 @@ function V.addRows(self)
             row.combo = self:addCombo(splitpoint, y, comboWidth, 20, ch.title, names, 1)
             row.combo.zaLabel = ch.title
             row.rate = self:addSlider(splitpoint, y, comboWidth, ch.title .. " speed", 0, 100, 5, 50)
-            row.rate.zaLabel = ch.title .. " speed (SAPI and OneCore voices)"
+            row.rate.zaLabel = ch.title .. " speed (voices of its own, not the screen reader)"
             row.volume = self:addSlider(splitpoint, y, comboWidth, ch.title .. " volume", 0, 100, 5, 100)
-            row.volume.zaLabel = ch.title .. " volume (SAPI and OneCore voices)"
+            row.volume.zaLabel = ch.title .. " volume (voices of its own, not the screen reader)"
             option(self, "zaVoice_" .. ch.id, row.combo, row)
             option(self, "zaVoiceRate_" .. ch.id, row.rate, row)
             option(self, "zaVoiceVolume_" .. ch.id, row.volume, row)
